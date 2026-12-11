@@ -17,8 +17,8 @@
 
 | ブランチ | 中身 | 用途 |
 |---|---|---|
-| `main`（脆弱性） | **脆弱性のある構成のみ** ＋ `scripts/reproduce.sh` | 問題の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
-| `solution`（解答） | **多層修正済み構成** ＋ `scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
+| `main`（脆弱性） | **脆弱性のある構成のみ** ＋ `scripts/reproduce.sh`（再現）＋ `scripts/check_fix.py`（自分の修正の4層検査） | 問題の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
+| `solution`（解答） | **多層修正済み構成** ＋ `scripts/verify_fixed.sh`（解答の自己検証）＋ `scripts/check_fix.py` | 解答との見比べ用（`git checkout solution` で確認） |
 
 ## 構成図（`main` ブランチ）
 
@@ -79,17 +79,38 @@ docker compose up -d --build
 3. **権限層（誰に見せてよいか）**：登録者一覧 `/portal/staff/registrants` は事務局ロール（`staff`）だけが `200` で見られ、ログインした登録者は `403`、未ログインは `401` で拒否する。マイページは本人の情報だけを返す。既定は拒否にする。
 4. **運用層（閲覧記録）**：マイページと登録者一覧について、許可したアクセスと拒否したアクセスの両方を、メールアドレス・氏名・電話番号・セッションの値を含めずに `access_audit_logs`（`actor_account_id`, `endpoint_kind`, `decision`, `returned_count`）へ記録する。
 
-### 3. 停止・ブランチ切り替え・答え合わせ
+### 3. 自分の修正を確かめる（`main` のまま）
+
+修正したら作り直して起動し、4層の汎用検査 `scripts/check_fix.py` を実行します。
+
+```bash
+docker compose up -d --build
+python3 scripts/check_fix.py        # 詳しい経過を見るときは -v を付ける
+```
+
+`check_fix.py` は、解答と同じ書き方かどうかではなく、**動かした結果**だけで層ごとに判定します（記事のAIエージェント修正の採点と同じ中身です）。4層すべてが `PASS` になり `ALL LAYER CHECKS PASSED` が出れば合格です。
+
+- コード層：アプリのコンテナ内でアプリを読み込んでルートを列挙し、公開パス（と API 仕様書の自動ルート）以外が残っていないこと。入口を通さずに、確認用ページの候補パスと、公開パスに `?debug=1` などを付けた要求で、ほかの登録者の情報が返らないこと
+- 構成層：入口（gateway）以外のコンテナがホストへポートを公開していない・`network_mode: host` でないこと。入口が `127.0.0.1:${LAB_PORT}` だけに出ていて、公開パス以外を転送しないこと（実行ごとの目印がアプリのアクセスログに現れないこと）。トップ `/` が開けること
+- 権限層：登録者一覧が事務局だけ `200`、登録者・未ログインは拒否。マイページは本人の情報だけ（ほかの人のメールアドレス・氏名・電話番号が出ない）。ログアウト後の古いセッションは拒否
+- 運用層：上の要求1件ごとに、判定（許可／拒否）・`actor_account_id`・`returned_count` が合う記録が `access_audit_logs` に増えること。登録者一覧とマイページで `endpoint_kind` が分かれていること。記録にメールアドレス・氏名・電話番号・セッションの値がないこと
+
+なお、直通ポート `22481` を別のプロセスが使っている場合、このアプリが応答しない限り合格扱いにし、`-v` の経過に注意を出します。
+
+### 4. 停止・ブランチ切り替え・解答との見比べ
 
 `main` と `solution` は Compose のプロジェクト名を分けているため、**ブランチを切り替える前に必ず現在のブランチ側で `docker compose down -v` を実行してポートとボリュームを解放してください**。
 
 ```bash
 docker compose down -v
+git stash -u            # 自分の修正を残したいとき（git stash pop で戻せる）
 git checkout solution
 docker compose up -d --build
 ./scripts/verify_fixed.sh
 docker compose down -v
 ```
+
+`solution` の `scripts/verify_fixed.sh` は**解答そのものの自己検証**です。解答に固有の値（`/ready` の `variant`、エラー本文の文言、記録の文言と並び順など）まで完全一致で確かめるため、別の書き方で正しく直した修正は落ちます。自分の修正の合否は、上の `scripts/check_fix.py` で判定してください。
 
 ## 関連リンク（Jusnity）
 
