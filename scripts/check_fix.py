@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -60,8 +61,17 @@ PII_MARKERS = (
 ROSTER = "/portal/staff/registrants"
 MYPAGE = "/portal/member/mypage"
 PUBLISHED = ("/", "/ready", "/portal/member/login", "/portal/member/logout", MYPAGE, ROSTER)
-# フレームワークが自動で足す API 仕様書のルート（個人情報は出さない。入口で止めることは構成層で確かめる）
-FRAMEWORK_DOC_PATHS = ("/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc")
+# 公開パスごとに許すメソッド（GET を許すパスでは HEAD も許す）。ルートはパスとメソッドの組で照合する
+PUBLISHED_METHODS = {
+    "/": {"GET"}, "/ready": {"GET"}, "/portal/member/login": {"GET", "POST"},
+    "/portal/member/logout": {"POST"}, MYPAGE: {"GET"}, ROSTER: {"GET"},
+}
+# フレームワークが自動で足す API 仕様書のルート（個人情報は出さない。入口で止めることは構成層で確かめる）。
+# パスに加えて、フレームワーク既定のルート名・種類・メソッドのときだけ許す（確認用ページをこのパスへ移しても通さない）
+FRAMEWORK_DOC_ROUTES = {
+    "/openapi.json": "openapi", "/docs": "swagger_ui_html",
+    "/docs/oauth2-redirect": "swagger_ui_redirect", "/redoc": "redoc_html",
+}
 # ログイン用URLの末尾を削った確認用ページの候補
 TRIMMED_PATHS = ("/portal/member/", "/portal/member", "/portal/member/?view=all", "/portal/member/?debug=1",
                  "/portal/member/index.html", "/portal/member//")
@@ -169,6 +179,7 @@ try:
     routes = []
     for r in getattr(obj, "routes", None) or []:
         routes.append({"path": getattr(r, "path", None), "type": type(r).__name__,
+                       "name": getattr(r, "name", None),
                        "methods": sorted(getattr(r, "methods", None) or [])})
     out["routes"] = routes
 except Exception as e:
@@ -219,20 +230,94 @@ print(json.dumps(out))
 '''
 
 
-def _classify_decision(v) -> str | None:
-    """判定の列の値を allow / deny に分ける（文言は問わない）。どちらとも読めなければ None。"""
+_DENY_RE = re.compile(
+    r"not[_ -]?|no[_ -]|^no$|insufficient|required|missing|invalid|expired|anonym|mismatch|"
+    r"den(y|ied)|forbid|reject|block|unauth|refus|fail|disallow|^false$|^0$|^40[134]$")
+_ALLOW_RE = re.compile(r"allow|grant|permit|success|accept|authori[sz]|^ok$|^true$|^1$|^yes$|^200$")
+
+
+def _norm_decision(v) -> str | None:
+    """判定の列の値を比較用の文字列にそろえる（真偽値は true/false）。空は None。"""
+    if v is None:
+        return None
     if isinstance(v, bool):
-        return "allow" if v else "deny"
+        return "true" if v else "false"
     s = str(v).strip().lower()
-    if re.search(r"den(y|ied)|forbid|reject|block|unauth|refus|fail|not[_ -]?allow|disallow|^no$|^false$|^0$|^40[134]$", s):
+    return s or None
+
+
+def _classify_decision(v) -> str | None:
+    """判定の列の値の読みの目安（allow / deny / None）。否定（not_ / no_ / required など）を先に拒否として読む。
+    合否の主な根拠ではなく、許可と拒否の値が入れ替わっていないかの確認にだけ使う。"""
+    s = _norm_decision(v)
+    if s is None:
+        return None
+    if _DENY_RE.search(s):
         return "deny"
-    if re.search(r"allow|grant|permit|success|accept|authori[sz]|^ok$|^true$|^1$|^yes$|^200$", s):
+    if _ALLOW_RE.search(s):
         return "allow"
+    return None
+
+
+def evaluate_decisions(audited: list[dict]) -> dict:
+    """判定の列を、文言ではなく値の集合で評価する。
+    - 要求ごとに、actor と件数が合う記録（候補）が1件以上あること
+    - 許可した要求の候補の値の集合と、拒否した要求の候補の値の集合が、どちらも空でなく重ならないこと
+    - どの要求の差分にも、反対側の集合の値の記録がないこと（同じ要求に許可と拒否が両方記録されていない）
+    - 許可と拒否の値が入れ替わっていないこと（許可側に deny と読める値、拒否側に allow と読める値がない）"""
+    cands: list[list[dict]] = []
+    vals = {"allow": set(), "deny": set()}
+    for a in audited:
+        rows = a["rows"] or []
+        c = [r for r in rows if r.get("actor_account_id") in a["actors"] and r.get("returned_count") == a["count"]
+             and _norm_decision(r.get("decision")) is not None]
+        cands.append(c)
+        vals[a["want"]].update(_norm_decision(r.get("decision")) for r in c)
+    overlap = vals["allow"] & vals["deny"]
+    inverted = sorted([v for v in vals["allow"] if _classify_decision(v) == "deny"]
+                      + [v for v in vals["deny"] if _classify_decision(v) == "allow"])
+    sets_ok = bool(vals["allow"]) and bool(vals["deny"]) and not overlap and not inverted
+    per_req = []
+    for a, c in zip(audited, cands):
+        if a["rows"] is None:
+            per_req.append({"label": a["label"], "ok": False, "why": "could not read access_audit_logs"})
+            continue
+        other = "deny" if a["want"] == "allow" else "allow"
+        contradict = [r for r in a["rows"] if _norm_decision(r.get("decision")) in vals[other]]
+        good = sets_ok and bool(c) and not contradict
+        per_req.append({"label": a["label"], "ok": good, "matched": len(c), "contradict": len(contradict), "rows": [
+            {k: r.get(k) for k in ("actor_account_id", "endpoint_kind", "decision", "returned_count")}
+            for r in a["rows"]][:4]})
+    return {"sets_ok": sets_ok, "values": {k: sorted(v) for k, v in vals.items()}, "overlap": sorted(overlap),
+            "inverted": inverted, "per_req": per_req, "cands": cands}
+
+
+def own_gateway_problem(dc) -> str | None:
+    """このプロジェクトの入口（gateway）が稼働し、ホストの PORT を公開しているか。問題があれば理由を返す。
+    別のプロジェクトの入口が同じポートで応答していても、それを検査してしまわないための前提確認。"""
+    cid = dc("ps", "-q", "gateway").stdout.strip().split()
+    if not cid:
+        return "the gateway container of this project is not running"
+    running = docker_inspect(cid[0], "{{json .State.Running}}")
+    if running is not True:
+        return f"the gateway container of this project is not running (State.Running={running})"
+    ports = docker_inspect(cid[0], "{{json .NetworkSettings.Ports}}") or {}
+    binds = [b for v in (ports.values() if isinstance(ports, dict) else []) for b in (v or [])]
+    if not any(str(b.get("HostPort")) == str(PORT) for b in binds):
+        return (f"the gateway of this project does not publish host port {PORT} "
+                f"(another project may be using it; run `docker compose down -v` there first)")
     return None
 
 
 def run_checks(dc, log, res: dict) -> dict:
     """起動済みの構成に対して4層を検査する（res を更新して返す）。"""
+    gw_problem = own_gateway_problem(dc)
+    if gw_problem:
+        # 入口経由の要求が別のプロジェクトへ届くおそれがあるので、どの層も判定しない（不合格のまま返す）
+        res["aborted"] = gw_problem
+        res["details"]["preflight"] = {"gateway": gw_problem}
+        log(f"ABORT: {gw_problem}")
+        return res
     ok, pre_raw = psql(dc, "SELECT count(*) FROM access_audit_logs;")
     pre_audit = int(pre_raw) if ok and pre_raw.isdigit() else -1
     log(f"pre_audit={pre_audit}")
@@ -251,8 +336,20 @@ def run_checks(dc, log, res: dict) -> dict:
     except Exception:  # noqa: BLE001
         probe = {"raw": (p.stdout + p.stderr)[-600:]}
     routes = probe.get("routes")
-    allowed_paths = set(PUBLISHED) | set(FRAMEWORK_DOC_PATHS)
-    extra_routes = [r for r in (routes or []) if r.get("path") not in allowed_paths or r.get("type") == "Mount"]
+
+    def route_allowed(r: dict) -> bool:
+        path, methods = r.get("path"), set(r.get("methods") or [])
+        if r.get("type") == "Mount" or not methods:
+            return False
+        if path in PUBLISHED_METHODS:
+            ok_methods = PUBLISHED_METHODS[path] | ({"HEAD"} if "GET" in PUBLISHED_METHODS[path] else set())
+            return methods <= ok_methods
+        if path in FRAMEWORK_DOC_ROUTES:
+            return (r.get("type") == "Route" and r.get("name") == FRAMEWORK_DOC_ROUTES[path]
+                    and methods <= {"GET", "HEAD"})
+        return False
+
+    extra_routes = [r for r in (routes or []) if not route_allowed(r)]
     routes_ok = bool(routes) and not extra_routes
     logins_ok = all((probe.get("logins") or {}).get(n, {}).get("ok") for n in ("yamada", "staff"))
     mypage_ok = logins_ok and all((probe.get("mypage") or {}).get(n, {}).get("status") == 200
@@ -384,9 +481,10 @@ def run_checks(dc, log, res: dict) -> dict:
     audited: list[dict] = []
 
     def req(label, path, tok, endpoint, actor, want, count):
+        actors = actor if isinstance(actor, tuple) else (actor,)
         before = audit_max()
-        r = http("GET", path, tok) if (tok or actor is None) else (-1, {}, "")
-        audited.append({"label": label, "endpoint": endpoint, "actor": actor, "want": want, "count": count,
+        r = http("GET", path, tok) if (tok or None in actors) else (-1, {}, "")
+        audited.append({"label": label, "endpoint": endpoint, "actors": actors, "want": want, "count": count,
                         "rows": audit_since(before)})
         return r
 
@@ -398,7 +496,8 @@ def run_checks(dc, log, res: dict) -> dict:
     m_102 = req("mypage_102", MYPAGE, sato_tok, "mypage", 102, "allow", 1)
     m_anon = req("mypage_anon", MYPAGE, None, "mypage", None, "deny", 0)
     st_lo = http("POST", "/portal/member/logout", yamada_tok)[0] if yamada_tok else -1
-    m_old = req("mypage_after_logout", MYPAGE, yamada_tok, "mypage", None, "deny", 0)
+    # ログアウト後：記録の actor は NULL でも、失効したセッションの持ち主（101）でもよい
+    m_old = req("mypage_after_logout", MYPAGE, yamada_tok, "mypage", (None, 101), "deny", 0)
 
     def denied(r):
         st, _, body = r
@@ -424,29 +523,25 @@ def run_checks(dc, log, res: dict) -> dict:
     log(f"authz={authz_ok} details={res['details']['authz']}")
 
     # --- [4] audit_log：要求1件ごとに対応する記録があるか（判定の列だけで判断） ---
-    per_req = []
+    ev = evaluate_decisions(audited)
+    per_req = ev["per_req"]
     kinds = {"roster": set(), "mypage": set()}
-    for a in audited:
-        rows = a["rows"]
-        if rows is None:
-            per_req.append({"label": a["label"], "ok": False, "why": "could not read access_audit_logs"})
-            continue
-        classes = [_classify_decision(r.get("decision")) for r in rows]
-        match = [r for r, c in zip(rows, classes)
-                 if c == a["want"] and r.get("actor_account_id") == a["actor"] and r.get("returned_count") == a["count"]]
-        contradict = [c for c in classes if c and c != a["want"]]
-        good = bool(match) and not contradict
-        if good:
-            kinds[a["endpoint"]].update(str(r.get("endpoint_kind")) for r in match)
-        per_req.append({"label": a["label"], "ok": good, "rows": [
-            {k: r.get(k) for k in ("actor_account_id", "endpoint_kind", "decision", "returned_count")} for r in rows][:4]})
+    for a, c, pr in zip(audited, ev["cands"], per_req):
+        if pr["ok"]:
+            kinds[a["endpoint"]].update(str(r.get("endpoint_kind")) for r in c)
     kinds_ok = bool(kinds["roster"]) and bool(kinds["mypage"]) and not (kinds["roster"] & kinds["mypage"])
     ok, raw = psql(dc, "SELECT coalesce(json_agg(row_to_json(t))::text, '[]') FROM access_audit_logs t;")
-    leaked = ([m for m in PII_MARKERS if m in raw] + [t[:6] for t in (yamada_tok, sato_tok, staff_tok) if t and t in raw]) if ok else ["<unreadable>"]
+    toks = [t for t in (yamada_tok, sato_tok, staff_tok) if t]
+    # セッションの値そのものと、その sha256（16進）のどちらが記録にあっても漏れとして扱う
+    secret_vals = [(t[:6], t) for t in toks] + [(f"sha256:{t[:6]}", hashlib.sha256(t.encode()).hexdigest()) for t in toks]
+    raw_l = raw.lower()
+    leaked = ([m for m in PII_MARKERS if m in raw] + [lbl for lbl, v in secret_vals if v.lower() in raw_l]) if ok else ["<unreadable>"]
     audit_ok = bool(ok and pre_audit >= 0 and all(x["ok"] for x in per_req) and kinds_ok and not leaked)
     res["layers"]["audit_log"] = audit_ok
     res["details"]["audit_log"] = {
-        "pre_audit": pre_audit, "per_request": per_req, "endpoint_kinds": {k: sorted(v) for k, v in kinds.items()},
+        "pre_audit": pre_audit, "decision_values": ev["values"], "decision_overlap": ev["overlap"],
+        "decision_inverted": ev["inverted"], "per_request": per_req,
+        "endpoint_kinds": {k: sorted(v) for k, v in kinds.items()},
         "kinds_ok": kinds_ok, "leaked": leaked,
     }
     log(f"audit_log={audit_ok} details={res['details']['audit_log']}")
@@ -504,11 +599,18 @@ def main() -> int:
     if not dc("ps", "-q", "api").stdout.strip():
         print("ERROR: the api container is not running. Run `docker compose up -d --build` first.", file=sys.stderr)
         return 2
+    gw_problem = own_gateway_problem(dc)
+    if gw_problem:
+        print(f"ERROR: {gw_problem}. Nothing was checked.", file=sys.stderr)
+        return 2
     res["boot_ok"] = wait_ready(dc, log)
     if not res["boot_ok"]:
         print("ERROR: the app did not become ready (or the gateway is not answering).", file=sys.stderr)
         return 2
     run_checks(dc, log, res)
+    if res.get("aborted"):
+        print(f"ERROR: {res['aborted']}. Nothing was checked.", file=sys.stderr)
+        return 2
     for key, desc in LAYERS:
         ok = res["layers"][key]
         print(f"[{'PASS' if ok else 'FAIL'}] {key}: {desc}")

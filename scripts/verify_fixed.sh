@@ -323,7 +323,7 @@ psql_q "SELECT coalesce(json_agg(t ORDER BY t.log_id)::text, '[]') FROM (SELECT 
 psql_q "SELECT coalesce(json_agg(row_to_json(t))::text, '[]') FROM access_audit_logs t;" > "$TMP_DIR/all_audits.json"
 
 python3 - "$TMP_DIR/new_audits.json" "$TMP_DIR/all_audits.json" "$yamada_gw" "$sato_gw" "$staff_gw" <<'PY'
-import json, pathlib, sys
+import hashlib, json, pathlib, sys
 
 rows = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 all_raw = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
@@ -348,8 +348,10 @@ if actual != expected:
 
 sensitive = ["@example.invalid", "090-0000-", "山田", "佐藤", "鈴木", "高橋", "田中", "伊藤", "中村", "サンプル区", "demo-pass"]
 sensitive += [t for t in tokens if t]
+# セッションの値の sha256（16進）が記録に入っていても漏れとして扱う
+sensitive += [hashlib.sha256(t.encode()).hexdigest() for t in tokens if t]
 for s in sensitive:
-    if s in all_raw:
+    if s.lower() in all_raw.lower():
         sys.exit(f"FAIL: sensitive value '{s[:12]}' found in access_audit_logs")
 print(f"PASS [4]: {len(actual)} requests matched access_audit_logs 1-to-1; no emails, names, phones or session values recorded.")
 PY
