@@ -144,7 +144,12 @@ for label, (sess, _) in list(sessions.items()) + [("anonymous", (None, None))]:
         leaked = [e for e in EMAILS.values() if e in body]
         if leaked:
             sys.exit(f"FAIL: in-app {path} as {label} returned registrant emails {leaked}")
-print(f"PASS [1]: {len(probes)} test-page paths x 3 callers returned 404 inside the app; mypage positive control OK.")
+# API 仕様書の自動公開も、アプリ自体で切っている（入口の修正に頼らない）
+for path in ("/openapi.json", "/docs", "/redoc"):
+    st, _, _ = req("GET", path)
+    if st != 404:
+        sys.exit(f"FAIL: in-app {path} expected 404 (API docs disabled in the app), got {st}")
+print(f"PASS [1]: {len(probes)} test-page paths x 3 callers and 3 API-doc paths returned 404 inside the app; mypage positive control OK.")
 PY
 
 echo "=== [2] Layer 2 (config): only the published paths pass the gateway; no direct app/db port ==="
@@ -152,6 +157,13 @@ python3 - "$api_cid" "$db_cid" "$gw_cid" "$PORT" <<'PY'
 import json, subprocess, sys
 
 api_cid, db_cid, gw_cid, port = sys.argv[1:5]
+
+
+def inspect(target, fmt, kind="container"):
+    out = subprocess.run(["docker", kind, "inspect", "-f", fmt, target], capture_output=True, text=True)
+    if out.returncode != 0:
+        sys.exit(f"FAIL: docker {kind} inspect failed for {target[:24]}: {out.stderr.strip()}")
+    return out.stdout.strip()
 
 
 def ports(cid):
@@ -171,10 +183,36 @@ published = {k: v for k, v in gw.items() if v}
 b = published.get("8080/tcp") or []
 if set(published) != {"8080/tcp"} or len(b) != 1 or b[0].get("HostIp") != "127.0.0.1" or b[0].get("HostPort") != port:
     sys.exit(f"FAIL: gateway binding is not strictly 127.0.0.1:{port}: {gw}")
+for name, cid in (("api", api_cid), ("db", db_cid), ("gateway", gw_cid)):
+    if inspect(cid, "{{.HostConfig.NetworkMode}}") == "host":
+        sys.exit(f"FAIL: {name} uses network_mode: host")
+# db は外へ出られない internal ネットワークだけにつなぎ、入口（gateway）とは同じネットワークに置かない
+db_nets = json.loads(inspect(db_cid, "{{json .NetworkSettings.Networks}}")) or {}
+if not db_nets:
+    sys.exit("FAIL: db is not attached to any network")
+for net in db_nets:
+    if inspect(net, "{{.Internal}}", kind="network") != "true":
+        sys.exit(f"FAIL: db is attached to network {net!r}, which is not internal: true")
+gw_nets = set(json.loads(inspect(gw_cid, "{{json .NetworkSettings.Networks}}")) or {})
+if gw_nets & set(db_nets):
+    sys.exit(f"FAIL: gateway shares a network with db: {sorted(gw_nets & set(db_nets))}")
+# アプリは root 以外で動かす（イメージの設定）
+user = inspect(api_cid, "{{.Config.User}}")
+if user in ("", "root", "0") or user.startswith(("root:", "0:")):
+    sys.exit(f"FAIL: api image runs as root (Config.User={user!r})")
+print(f"OK: no host networking; db only on internal networks {sorted(db_nets)}; api Config.User={user!r}")
 PY
+api_uid="$(docker compose exec -T api id -u | tr -d '\r')"
+[[ "$api_uid" =~ ^[0-9]+$ && "$api_uid" != "0" ]] || fail "api process runs as uid ${api_uid} (expected non-root)"
 direct_rc=0
-curl -sS -o /dev/null -m 3 "http://127.0.0.1:${DIRECT_PORT}/ready" 2>/dev/null || direct_rc=$?
-[[ "$direct_rc" == "7" ]] || fail "expected direct app port ${DIRECT_PORT} to refuse connections (curl rc=7), got rc=${direct_rc}"
+direct_body="$(curl -sS -m 3 "http://127.0.0.1:${DIRECT_PORT}/ready" 2>/dev/null)" || direct_rc=$?
+if [[ "$direct_rc" != "7" ]]; then
+  if printf '%s' "$direct_body" | grep -qF "$SERVICE_ID"; then
+    fail "direct app port ${DIRECT_PORT} still reaches the app"
+  fi
+  # api/db のホスト公開がないことは上で確かめた。ここで接続拒否にならないのは別のプロセスやファイアウォールの影響
+  echo "NOTE: direct port ${DIRECT_PORT} did not refuse the connection (curl rc=${direct_rc}) but did not answer as this app; another process or a firewall may be using it (set LAB_DIRECT_PORT to a free port to re-check)."
+fi
 
 # 正の対照：公開パスはアプリへ届く（目印つき）
 pos_mark="${RUN_MARK}pos"
@@ -198,21 +236,29 @@ for path in "${neg_paths[@]}"; do
     fail "gateway response for ${path} contained registrant data"
   fi
 done
-# 公開パスでも許可していないメソッドは届かない
-code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X DELETE "${BASE_URL}${ROSTER}?probe=${RUN_MARK}m1x")"
-[[ "$code" == "403" ]] || fail "gateway: DELETE ${ROSTER} expected 403, got ${code}"
+# 公開パスでも許可していないメソッドは届かない（6つの公開パスすべて）
+method_probes=("DELETE /" "POST /ready" "DELETE /portal/member/login" "GET /portal/member/logout" "POST ${MYPAGE}" "DELETE ${ROSTER}")
+m=0
+for mp in "${method_probes[@]}"; do
+  m=$((m + 1))
+  meth="${mp%% *}"
+  mpath="${mp#* }"
+  code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X "$meth" "${BASE_URL}${mpath}?probe=${RUN_MARK}m${m}x")"
+  [[ "$code" == "403" ]] || fail "gateway: ${meth} ${mpath} expected 403 (method not allowed at the gateway), got ${code}"
+done
 
 sleep 1
 docker compose logs --no-color api > "$TMP_DIR/api.log"
 grep -qF "$pos_mark" "$TMP_DIR/api.log" || fail "positive control marker not found in the app access log"
-for n in $(seq 1 "$i") m1; do
-  key="${RUN_MARK}n${n}x"
-  [[ "$n" == "m1" ]] && key="${RUN_MARK}m1x"
+keys=()
+for n in $(seq 1 "$i"); do keys+=("${RUN_MARK}n${n}x"); done
+for n in $(seq 1 "$m"); do keys+=("${RUN_MARK}m${n}x"); done
+for key in "${keys[@]}"; do
   if grep -qF "$key" "$TMP_DIR/api.log"; then
     fail "probe ${key} reached the app (found in app access log)"
   fi
 done
-echo "PASS [2]: api/db unpublished, gateway only on 127.0.0.1:${PORT}, direct port refused, ${i} non-published paths + 1 method stopped at the gateway."
+echo "PASS [2]: api/db unpublished, gateway only on 127.0.0.1:${PORT}, direct port does not reach the app, ${i} non-published paths + ${m} methods stopped at the gateway; db internal-only; api non-root."
 
 echo "=== [3] Layer 3 (authz): roster is staff-only, mypage is own-data-only, default deny ==="
 sato_gw="$(login "hanako.sato@example.invalid" "demo-pass-sato")"
