@@ -1,4 +1,4 @@
-name: jusnity-lab-d57-main
+name: jusnity-lab-d57-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_portal"]
       interval: 2s
@@ -22,9 +24,12 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # 開発時の名残：入口（gateway）を通らないアプリ直通ポートがホスト側に開いたままになっている
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-22481}:8000"
+    # 修正：アプリ直通ポートは公開しない。入口（gateway）からだけ届く
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -34,3 +39,10 @@ services:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-22480}:8080"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true

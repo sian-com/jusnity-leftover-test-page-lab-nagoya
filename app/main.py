@@ -1,11 +1,15 @@
-"""教材用の架空ボランティア登録ポータル（main：脆弱性のある構成）。
+"""教材用の架空ボランティア登録ポータル（solution：多層修正済みの構成）。
 
-実在のシステムの再現ではありません。公表された構造（開発時の動作確認用ページの残存、
-ログイン用URLから一部を削ったURLでの到達、ログイン済みかだけの確認）を、
-教材として最小構成で作ったものです。データはすべて架空です。
+実在のシステムの再現ではありません。データはすべて架空です。
+修正の要点：
+  1. コード層：開発時の動作確認用ページ（/portal/member/）を本番のアプリから取り除いた
+  2. 構成層：入口（gateway/nginx.conf）が公開パスだけを転送し、アプリ直通ポートを閉じた（docker-compose.yml）
+  3. 権限層：個人情報を出す画面で「ログイン済みか」に加えて「誰に見せてよいか」を毎回確かめ、既定は拒否
+  4. 運用層：個人情報を出す画面の許可・拒否を、値を含めずに access_audit_logs へ記録する
 """
 import hashlib
 import html
+import logging
 import os
 import secrets
 from typing import Optional
@@ -18,24 +22,41 @@ from psycopg.rows import dict_row
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-volunteer-portal-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 SESSION_COOKIE = "lab_session"
 SESSION_HOURS = 8
 MAX_FORM_BYTES = 4096
 
-app = FastAPI(title="Demo Volunteer Portal (lab)")
+logger = logging.getLogger("portal_app")
+# API 仕様書の自動公開も本番では切る
+app = FastAPI(title="Demo Volunteer Portal (lab)", docs_url=None, redoc_url=None, openapi_url=None)
 
 MYPAGE_COLUMNS = [("display_name", "氏名"), ("email", "メールアドレス"), ("phone", "電話番号"), ("activity_area", "活動希望地区")]
 ROSTER_COLUMNS = [("account_id", "登録番号"), ("display_name", "氏名"), ("email", "メールアドレス"), ("phone", "電話番号"), ("activity_area", "活動希望地区")]
-DEVCHECK_COLUMNS = [("account_id", "登録番号"), ("display_name", "氏名"), ("email", "メールアドレス"), ("registered_at", "登録日時")]
+
+DENIED_RESPONSES = {
+    "denied_unauthenticated": (401, "authentication_required"),
+    "denied_forbidden": (403, "forbidden"),
+}
 
 
 @app.middleware("http")
-async def mark_upstream(request: Request, call_next):
-    # 応答がアプリから来たことを示す目印（演習の検査で、入口がどのパスをアプリへ渡したかを見分けるのに使う）
+async def security_headers(request: Request, call_next):
     response = await call_next(request)
+    # 応答がアプリから来たことを示す目印（演習の検査で、入口がどのパスをアプリへ渡したかを見分けるのに使う）
     response.headers["X-Lab-Upstream"] = "portal-api"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    if request.url.path.startswith("/portal/"):
+        # 個人情報を含む画面はブラウザや中継のキャッシュに残さない
+        response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.exception_handler(psycopg.Error)
+async def handle_db_error(_request: Request, exc: psycopg.Error):
+    logger.error("database error: sqlstate=%s", getattr(exc, "sqlstate", "unknown"))
+    return JSONResponse(status_code=500, content={"detail": "internal_server_error"})
 
 
 def get_conn() -> psycopg.Connection:
@@ -61,6 +82,28 @@ def current_account(conn: psycopg.Connection, request: Request) -> Optional[dict
     ).fetchone()
 
 
+def authorize(account: Optional[dict], required_role: Optional[str]) -> str:
+    """誰に見せてよいかを判定する。条件に当てはまらなければ拒否（既定は拒否）。"""
+    if account is None:
+        return "denied_unauthenticated"
+    if required_role is not None and account["role"] != required_role:
+        return "denied_forbidden"
+    return "allowed"
+
+
+def record_audit(conn, actor_id, endpoint_kind, decision, returned_count) -> None:
+    # 誰が・どの画面を・許可か拒否か・何件返したかだけを残す（メールアドレス等の値やセッションの値は残さない）
+    conn.execute(
+        "INSERT INTO access_audit_logs (actor_account_id, endpoint_kind, decision, returned_count) VALUES (%s, %s, %s, %s)",
+        (actor_id, endpoint_kind, decision, returned_count),
+    )
+
+
+def denied_response(decision: str) -> JSONResponse:
+    status, detail = DENIED_RESPONSES[decision]
+    return JSONResponse(status_code=status, content={"detail": detail})
+
+
 def render_page(title: str, inner_html: str) -> str:
     return (
         "<!doctype html><html lang='ja'><head><meta charset='utf-8'>"
@@ -76,10 +119,6 @@ def render_table(rows: list[dict], columns: list[tuple[str, str]]) -> str:
         for r in rows
     )
     return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
-
-
-def unauthenticated() -> JSONResponse:
-    return JSONResponse(status_code=401, content={"detail": "authentication_required"})
 
 
 @app.get("/ready")
@@ -129,6 +168,7 @@ async def login(request: Request):
             (hash_token(token), row["account_id"], SESSION_HOURS),
         )
     response = RedirectResponse("/portal/member/mypage", status_code=303)
+    # 本番（HTTPS）では secure=True も付ける。演習は 127.0.0.1 の HTTP のため付けていない
     response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", path="/", max_age=SESSION_HOURS * 3600)
     return response
 
@@ -148,40 +188,33 @@ def logout(request: Request):
 def mypage(request: Request):
     with get_conn() as conn:
         account = current_account(conn, request)
-    if account is None:
-        return unauthenticated()
+        decision = authorize(account, None)
+        actor_id = account["account_id"] if account else None
+        if decision != "allowed":
+            record_audit(conn, actor_id, "member_mypage", decision, 0)
+            return denied_response(decision)
+        # 本人の情報だけを返す（ほかの登録者を指定する入力は受け取らない）
+        record_audit(conn, actor_id, "member_mypage", "allowed", 1)
     return render_page("マイページ", render_table([account], MYPAGE_COLUMNS))
 
 
 @app.get("/portal/staff/registrants", response_class=HTMLResponse)
 def staff_registrants(request: Request):
     with get_conn() as conn:
-        # ログイン済みかだけを確かめている（事務局の担当者かどうか＝誰に見せてよいかは確かめていない）
         account = current_account(conn, request)
-        if account is None:
-            return unauthenticated()
+        decision = authorize(account, "staff")
+        actor_id = account["account_id"] if account else None
+        if decision != "allowed":
+            record_audit(conn, actor_id, "staff_registrants", decision, 0)
+            return denied_response(decision)
         rows = conn.execute(
             "SELECT account_id, display_name, email, phone, activity_area "
             "FROM portal_accounts WHERE role = 'registrant' ORDER BY account_id"
         ).fetchall()
+        record_audit(conn, actor_id, "staff_registrants", "allowed", len(rows))
     return render_page("登録者一覧（事務局用）", render_table(rows, ROSTER_COLUMNS))
 
 
-# ---------------------------------------------------------------------------
-# 開発時の動作確認用ページ（登録処理の確認に使ったものが、本番の構成にも残っている）
-# 画面からはリンクされていないが、ログイン用URL /portal/member/login から
-# 末尾の login を削った /portal/member/ で開ける。ログイン済みかだけを確かめ、
-# 誰がログインしていても登録者全員の情報を表示する。
-# ---------------------------------------------------------------------------
-@app.get("/portal/member/", response_class=HTMLResponse)
-def devcheck_registrants(request: Request):
-    with get_conn() as conn:
-        account = current_account(conn, request)
-        if account is None:
-            return unauthenticated()
-        rows = conn.execute(
-            "SELECT account_id, display_name, email, registered_at "
-            "FROM portal_accounts WHERE role = 'registrant' ORDER BY account_id"
-        ).fetchall()
-    inner = "<p>登録処理の動作確認用（開発用）</p>" + render_table(rows, DEVCHECK_COLUMNS)
-    return render_page("動作確認用ページ", inner)
+# 開発時の動作確認用ページ（/portal/member/）は本番のアプリから削除した。
+# 開発中に確認用の画面が要るときは、本番の構成に含まれない別のアプリ・別の起動設定に置き、
+# 公開前の点検（scripts/verify_fixed.sh）で「公開パス以外が 404 になること」を確かめる。
